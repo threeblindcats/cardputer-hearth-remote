@@ -1,4 +1,4 @@
-// Hearth Remote Adv v1.1 - tilt/keyboard Home Assistant remote for M5Stack Cardputer ADV
+// Hearth Remote Adv v1.2 - tilt/keyboard Home Assistant remote for M5Stack Cardputer ADV
 // Standalone M5Launcher SD app (app-only .bin). M5Launcher and Bruce stay untouched.
 // Secrets (Wi-Fi + HA token) are read at boot from /hearth_remote.json on the SD card.
 // Nothing secret is compiled into this firmware.
@@ -18,7 +18,7 @@
 #include <DNSServer.h>
 #include <esp_sleep.h>
 
-static const char* APP_VER  = "v1.1";
+static const char* APP_VER  = "v1.2";
 static const char* UPDATE_MANIFEST_URL = "https://github.com/threeblindcats/cardputer-hearth-remote/releases/latest/download/latest.json";
 static const char* DL_DIR = "/downloads";
 static const char* AP_NAME = "HearthRemote-Setup";
@@ -29,6 +29,7 @@ static const char* DEFAULT_HA_URL = "https://ha.beverbeverbever.fyi";
 // The ONLY lights this remote controls. All On / All Off use exactly this list.
 struct LightDef { const char* id; const char* name; bool hsMode; };
 static const int NL = 9;
+static const uint16_t ALL_LIGHTS_MASK = 0x1FF;   // exactly the 9 LIGHTS, never a smart plug
 static const LightDef LIGHTS[NL] = {
   {"light.h6004",                               "Kitchen",  false},  // 1  rgb
   {"light.h6004_3",                             "Dining",   false},  // 2  rgb
@@ -467,12 +468,50 @@ static void batteryTick() {
 }
 
 // ---------------------------------------------------------------- IMU
+
+// ---------------------------------------------------------------- v1.2 firm shake -> all 9 lights on
+extern bool portalActive;
+extern bool updScreen;
+
+static const float SHAKE_SPIKE_G = 1.15f;      // |magnitude - 1g| must exceed this
+static const uint32_t SHAKE_SEP_MS = 80;       // spikes must be at least this far apart
+static const uint32_t SHAKE_WINDOW_MS = 650;   // both spikes within this window
+static const uint32_t SHAKE_COOLDOWN_MS = 3000;
+static int shakeSpikes = 0;
+static uint32_t shakeFirstMs = 0, shakeLastSpikeMs = 0, shakeCooldownUntil = 0;
+static bool shakeAbove = false;
+
+static void shakeFeed(float ax, float ay, float az) {
+  float mag = sqrtf(ax * ax + ay * ay + az * az);
+  bool above = fabsf(mag - 1.0f) > SHAKE_SPIKE_G;
+  uint32_t now = millis();
+  bool rising = above && !shakeAbove;   // only the start of a spike counts
+  shakeAbove = above;
+  bool blocked = clutch || portalActive || updScreen;   // also covers update check/download
+  if (blocked) { shakeSpikes = 0; return; }
+  if (shakeCooldownUntil && (int32_t)(now - shakeCooldownUntil) < 0) return;
+  if (shakeSpikes && now - shakeFirstMs > SHAKE_WINDOW_MS) shakeSpikes = 0;
+  if (!rising) return;
+  if (shakeSpikes && now - shakeLastSpikeMs < SHAKE_SEP_MS) return;
+  if (shakeSpikes == 0) { shakeSpikes = 1; shakeFirstMs = now; shakeLastSpikeMs = now; return; }
+  shakeLastSpikeMs = now;
+  shakeSpikes++;
+  if (shakeSpikes >= 2) {
+    shakeSpikes = 0;
+    shakeCooldownUntil = now + SHAKE_COOLDOWN_MS;
+    enqueue(C_ON, ALL_LIGHTS_MASK);
+    toast("SHAKE -> ALL ON", 0xAFE0, 1500);
+    M5Cardputer.Speaker.tone(1200, 70);
+  }
+}
+
 static void imuTick() {
   if (!M5.Imu.isEnabled()) { imuOk = false; return; }
   if (!M5.Imu.update()) return;
   float ax, ay, az;
   if (!M5.Imu.getAccelData(&ax, &ay, &az)) return;
   imuOk = true;
+  shakeFeed(ax, ay, az);
   // Pitch/roll from gravity. Signs/axes are relative to the clutch snapshot,
   // so the starting pose (lying in bed, sitting up) does not matter.
   float pitch = atan2f(-ay, sqrtf(ax * ax + az * az)) * 180.0f / PI;

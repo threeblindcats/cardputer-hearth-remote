@@ -2,7 +2,9 @@
 
 Tilt + keyboard Home Assistant remote for the M5Stack Cardputer ADV, installed as an M5Launcher app from the SD card.
 
-Current release: **v1.1** (`releases/HearthRemoteAdv_v1.1.bin`, app-only image).
+Current release: **v1.2** (`releases/HearthRemoteAdv_v1.2.bin`, app-only image).
+
+v1.2: a firm shake (two strong jolts within about 0.65 s) turns all 9 lights on. It is ignored while SPACE tilt is held, on the setup screen, and on the update screen.
 
 ## Setup (phone, no file editing)
 If the remote has no saved Wi-Fi/Home Assistant settings, it starts a Wi-Fi hotspot **HearthRemote-Setup**.
