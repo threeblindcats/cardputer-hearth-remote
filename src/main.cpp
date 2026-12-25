@@ -1,4 +1,4 @@
-// Hearth Remote Adv v1.2 - tilt/keyboard Home Assistant remote for M5Stack Cardputer ADV
+// Hearth Remote Adv v1.3 (dedicated standalone, Wi-Fi self-OTA) - tilt/keyboard Home Assistant remote for M5Stack Cardputer ADV
 // Standalone M5Launcher SD app (app-only .bin). M5Launcher and Bruce stay untouched.
 // Secrets (Wi-Fi + HA token) are read at boot from /hearth_remote.json on the SD card.
 // Nothing secret is compiled into this firmware.
@@ -16,9 +16,9 @@
 #include <Preferences.h>
 #include <WebServer.h>
 #include <DNSServer.h>
-#include <esp_sleep.h>
+#include <Update.h>
 
-static const char* APP_VER  = "v1.2";
+static const char* APP_VER  = "v1.3";
 static const char* UPDATE_MANIFEST_URL = "https://github.com/threeblindcats/cardputer-hearth-remote/releases/latest/download/latest.json";
 static const char* DL_DIR = "/downloads";
 static const char* AP_NAME = "HearthRemote-Setup";
@@ -545,7 +545,8 @@ extern UpdState updState;
 void cycleRotation();
 void updateStart();
 void startSetupPortal();
-void rebootToLauncher();
+void updateForce();
+static void updateStartEx(bool force);
 void portalTick();
 
 static void drawTopBar(Shared& s) {
@@ -759,8 +760,8 @@ static void drawUpdate() {
   }
   canvas.setFont(&fonts::Font2);
   canvas.setTextColor(FG, BG);
-  if (updState == U_DONE) canvas.drawString("OK: restart to M5Launcher", 6, 100);
-  else if (updState == U_ERROR || updState == U_LATEST) canvas.drawString("DEL: back", 6, 100);
+  if (updState == U_DOWNLOADING) canvas.drawString((updMsg + " " + String(updPct) + "%").c_str(), 6, 100);
+  else if (updState == U_ERROR || updState == U_LATEST) canvas.drawString("F: reinstall   DEL: back", 6, 100);
   canvas.pushSprite(0, 0);
 }
 
@@ -949,8 +950,10 @@ static void keyboardTick() {
     for (size_t i = 0; i < now.word.length(); i++) if (now.word[i] == (char)96) escNow = true;
     bool escPrev = false;
     for (size_t i = 0; i < prevKeys.word.length(); i++) if (prevKeys.word[i] == (char)96) escPrev = true;
-    if (now.enter && !prevKeys.enter && updState == U_DONE) rebootToLauncher();
-    else if (((now.backspace && !prevKeys.backspace) || (escNow && !escPrev)) && updState != U_CHECKING && updState != U_DOWNLOADING) updScreen = false;
+    bool fNow = now.word.indexOf('f') >= 0 || now.word.indexOf('F') >= 0;
+    bool fPrev = prevKeys.word.indexOf('f') >= 0 || prevKeys.word.indexOf('F') >= 0;
+    if (fNow && !fPrev && (updState == U_LATEST || updState == U_ERROR)) { prevKeys = now; updateStartEx(true); return; }
+    if (((now.backspace && !prevKeys.backspace) || (escNow && !escPrev)) && updState != U_CHECKING && updState != U_DOWNLOADING) updScreen = false;
     prevKeys = now;
     return;
   }
@@ -1137,7 +1140,7 @@ static bool httpGetString(const String& url, String& out) {
   return code == 200;
 }
 
-static bool downloadToSd(const String& url, const String& path) {
+static bool otaDownloadAndFlash(const String& url) {
   WiFiClientSecure cli; cli.setInsecure();
   HTTPClient http;
   http.setFollowRedirects(HTTPC_STRICT_FOLLOW_REDIRECTS);
@@ -1148,45 +1151,48 @@ static bool downloadToSd(const String& url, const String& path) {
   int code = http.GET();
   if (code != 200) { updMsg = "Download failed (" + String(code) + ")"; http.end(); return false; }
   int total = http.getSize();
-  if (SD.exists(path)) SD.remove(path);
-  File f = SD.open(path, FILE_WRITE);
-  if (!f) { updMsg = "Can't write to SD"; http.end(); return false; }
+  if (total <= 0) { updMsg = "Unknown download size"; http.end(); return false; }
+  if (!Update.begin(total, U_FLASH)) { updMsg = "No room for update"; http.end(); return false; }
   WiFiClient* stream = http.getStreamPtr();
   uint8_t buf[2048];
   int written = 0;
   uint32_t lastData = millis();
-  bool first = true, bad = false;
-  while (http.connected() && (total < 0 || written < total)) {
+  bool bad = false;
+  while (written < total) {
     size_t avail = stream->available();
     if (avail) {
       int n = stream->readBytes(buf, avail > sizeof buf ? sizeof buf : avail);
       if (n <= 0) break;
-      if (first) { first = false; if (buf[0] != 0xE9) { bad = true; break; } }
-      if ((int)f.write(buf, n) != n) { bad = true; break; }
+      if (written == 0 && buf[0] != 0xE9) { bad = true; break; }
+      if ((int)Update.write(buf, n) != n) { bad = true; updMsg = "Flash write failed"; break; }
       written += n;
       lastData = millis();
-      if (total > 0) updPct = (int)((int64_t)written * 100 / total);
+      updPct = (int)((int64_t)written * 100 / total);
       drawUpdate();
-      portalTick();
     } else {
+      if (!http.connected() && !stream->available()) break;
       if (millis() - lastData > 15000) break;
       delay(2);
     }
   }
-  f.close();
   http.end();
-  if (bad) { SD.remove(path); updMsg = "Not a valid app file"; return false; }
-  if (written < 100000 || (total > 0 && written != total)) { SD.remove(path); updMsg = "Download incomplete"; return false; }
+  if (bad || written != total) {
+    Update.abort();
+    if (!bad) updMsg = "Download incomplete";
+    else if (!updMsg.length() || updMsg.startsWith("Updating")) updMsg = "Not a valid app file";
+    return false;
+  }
+  if (!Update.end(true)) { updMsg = "Update verify failed"; return false; }
   updPct = 100;
   return true;
 }
 
-void updateStart() {
+static void updateStartEx(bool force) {
   updScreen = true;
   updNewVer = "";
   updPct = 0;
+  updMsg = "";
   if (WiFi.status() != WL_CONNECTED) { updState = U_ERROR; updMsg = "No Wi-Fi"; drawUpdate(); return; }
-  if (!sdMounted()) { updState = U_ERROR; updMsg = "No SD card"; drawUpdate(); return; }
   updState = U_CHECKING;
   updMsg = "Checking GitHub...";
   drawUpdate();
@@ -1197,33 +1203,20 @@ void updateStart() {
   updNewVer = (const char*)(doc["version"] | "");
   updUrl = (const char*)(doc["url"] | "");
   if (!updNewVer.length() || !updUrl.length()) { updState = U_ERROR; updMsg = "Bad update info"; drawUpdate(); return; }
-  if (versionNum(updNewVer) <= versionNum(APP_VER)) { updState = U_LATEST; updMsg = "Already up to date"; drawUpdate(); return; }
+  if (!force && versionNum(updNewVer) <= versionNum(APP_VER)) { updState = U_LATEST; updMsg = "Already up to date"; drawUpdate(); return; }
   updState = U_DOWNLOADING;
-  updMsg = "Downloading...";
+  updMsg = "Updating " + updNewVer + "...";
   drawUpdate();
-  if (!SD.exists(DL_DIR)) SD.mkdir(DL_DIR);
-  updFile = String(DL_DIR) + "/HearthRemoteAdv_" + updNewVer + ".bin";
-  if (!downloadToSd(updUrl, updFile)) { updState = U_ERROR; drawUpdate(); return; }
+  if (!otaDownloadAndFlash(updUrl)) { updState = U_ERROR; drawUpdate(); return; }
   updState = U_DONE;
-  updMsg = "Saved to SD downloads";
+  updMsg = "Updated! Rebooting...";
   drawUpdate();
+  delay(1500);
+  ESP.restart();
 }
 
-void rebootToLauncher() {
-  // M5Launcher's bootloader opens Launcher after a deep-sleep wake (not after a software restart).
-  canvas.fillScreen(BG);
-  canvas.setFont(&fonts::FreeSansBold12pt7b);
-  canvas.setTextColor(ACC, BG);
-  canvas.setTextDatum(middle_center);
-  canvas.drawString("Opening M5Launcher", 120, 60);
-  canvas.setFont(&fonts::FreeSansBold9pt7b);
-  canvas.drawString("SD > downloads > Install", 120, 90);
-  canvas.setTextDatum(top_left);
-  canvas.pushSprite(0, 0);
-  delay(800);
-  esp_sleep_enable_timer_wakeup(300000);
-  esp_deep_sleep_start();
-}
+void updateStart() { updateStartEx(false); }
+void updateForce() { updateStartEx(true); }
 
 static void loadRotationEarly() {
   Preferences p;
