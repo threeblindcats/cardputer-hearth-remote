@@ -19,7 +19,7 @@
 #include <esp_sleep.h>
 
 static const char* APP_VER  = "v1.1";
-static const char* UPDATE_MANIFEST_URL = "https://raw.githubusercontent.com/threeblindcats/cardputer-hearth-remote/main/latest.json";
+static const char* UPDATE_MANIFEST_URL = "https://github.com/threeblindcats/cardputer-hearth-remote/releases/latest/download/latest.json";
 static const char* DL_DIR = "/downloads";
 static const char* AP_NAME = "HearthRemote-Setup";
 static const char* CFG_PATH = "/hearth_remote.json";
