@@ -1,0 +1,6 @@
+{
+  "wifi_ssid": "YOUR_WIFI_NAME",
+  "wifi_pass": "YOUR_WIFI_PASSWORD",
+  "ha_url": "https://ha.beverbeverbever.fyi",
+  "ha_token": "PASTE_A_HOME_ASSISTANT_LONG_LIVED_ACCESS_TOKEN_HERE"
+}

@@ -1,0 +1,4 @@
+.pio/
+attic/
+hearth_remote.json
+*.local
